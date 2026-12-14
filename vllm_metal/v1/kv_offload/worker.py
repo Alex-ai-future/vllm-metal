@@ -1,17 +1,28 @@
 # SPDX-License-Identifier: Apache-2.0
 """OffloadingWorker moving KV chunks between ``KVCacheStorage`` and the host pool.
 
-Transfers run synchronously in ``submit_store``/``submit_load``. Upstream
-resolves their blocks to device pointers; the worker turns those back into
+Upstream resolves blocks to device pointers; the worker turns those back into
 block ids and moves whole pages of ``storage.pages``, the regions of vLLM's KV
 allocation, through MLX. Loads write with the native scatter, as
 ``KVCacheStorage.copy_blocks`` does: an MLX index-assign on a page view never
 reaches the buffer.
+
+Stores copy synchronously. The host pool is what the disk tier reads, so the
+bytes are in place before ``submit_store`` returns.
+
+Loads schedule the scatter on MLX's default stream, which is also the forward
+stream, and return without waiting. The overlap is that GPU read against later
+CPU work, not against the model's forward. ``get_finished`` reports a load
+only after the scatter's fence has signaled, and ``wait`` blocks until the
+jobs a same-step read needs are in that state.
 """
 
 from __future__ import annotations
 
+import threading
 import time
+from collections import deque
+from dataclasses import dataclass, field
 
 import mlx.core as mx
 import numpy as np
@@ -33,6 +44,62 @@ logger = init_logger(__name__)
 
 # Caps the transient one gather or scatter holds.
 _SLICE_BYTES = 256 << 20
+
+
+def _await_load_fences(fences: list[mx.array]) -> None:
+    """Block until these scheduled arrays are available.
+
+    ``mx.async_eval`` has already committed them. ``mx.eval`` on an array that
+    is no longer unscheduled only waits for its event.
+    """
+    if fences:
+        mx.eval(*fences)
+
+
+@dataclass
+class _Done:
+    result: TransferResult
+
+
+@dataclass
+class _PendingLoad:
+    """One load whose tail slice is scheduled and not yet signaled.
+
+    ``rows`` are the ``mx.array`` buffers the scatter kernel reads. Fancy
+    indexing has already copied the host-pool rows, so the pool may be reused;
+    these arrays may not be dropped until ``ready`` is set, which is after
+    ``_await_load_fences`` returns.
+    """
+
+    job_id: int
+    rows: list[mx.array]
+    fences: list[mx.array]
+    num_bytes: int
+    started: float
+    ready: threading.Event = field(default_factory=threading.Event)
+    success: bool = False
+    finished_at: float = 0.0
+
+    def to_result(self) -> TransferResult:
+        if not self.success:
+            return TransferResult(job_id=self.job_id, success=False)
+        return TransferResult(
+            job_id=self.job_id,
+            success=True,
+            transfer_size=self.num_bytes,
+            transfer_time=self.finished_at - self.started,
+        )
+
+
+@dataclass
+class _ScheduledSlice:
+    rows: list[mx.array]
+    fences: list[mx.array]
+    num_bytes: int
+
+    def release(self) -> None:
+        self.rows.clear()
+        self.fences.clear()
 
 
 class MetalKVOffloadWorker(OffloadingWorker):
@@ -58,7 +125,11 @@ class MetalKVOffloadWorker(OffloadingWorker):
         self.blocks_per_chunk = blocks_per_chunk
         self.num_cpu_chunks = num_cpu_chunks
         self.region: MetalSharedOffloadRegion | None = region
-        self._finished: list[TransferResult] = []
+        # Submission order. Stores are already done; a load stays until its
+        # fence has signaled. ``get_finished`` may emit a later store while an
+        # earlier load is still open, and it will not emit a later load first.
+        self._queue: deque[_Done | _PendingLoad] = deque()
+        self._loads: dict[int, _PendingLoad] = {}
         self._num_gpu_blocks = int(storage.config.num_blocks)
 
         # The pool lives in the shared region so the disk tier reads the same
@@ -106,7 +177,7 @@ class MetalKVOffloadWorker(OffloadingWorker):
                 f"unexpected store spec types {type(device_ptrs).__name__} -> "
                 f"{type(dst_spec).__name__}"
             )
-        self._submit(job_id, device_ptrs, dst_spec, store=True)
+        self._submit_store(job_id, device_ptrs, dst_spec)
         return True
 
     def submit_load(
@@ -116,7 +187,6 @@ class MetalKVOffloadWorker(OffloadingWorker):
         device_ptrs: DevicePointers,
         expedited: bool = False,
     ) -> bool:
-        # Transfers finish inside submission, so an expedited load never queues.
         if not isinstance(src_spec, CPULoadStoreSpec) or not isinstance(
             device_ptrs, DevicePointers
         ):
@@ -124,32 +194,89 @@ class MetalKVOffloadWorker(OffloadingWorker):
                 f"unexpected load spec types {type(src_spec).__name__} -> "
                 f"{type(device_ptrs).__name__}"
             )
-        self._submit(job_id, device_ptrs, src_spec, store=False)
+        # Scheduled on the default stream and not waited on here. An expedited
+        # load is not parked behind other loads; the caller waits before the
+        # same step's forward. Earlier slices of this load are waited on only
+        # to keep a single slice of source rows alive.
+        self._submit_load(job_id, device_ptrs, src_spec)
         return True
 
-    def _submit(
+    def _finish_now(self, job_id: int, num_bytes: int, started: float) -> None:
+        self._queue.append(
+            _Done(
+                TransferResult(
+                    job_id=job_id,
+                    success=True,
+                    transfer_size=num_bytes,
+                    transfer_time=time.perf_counter() - started,
+                )
+            )
+        )
+
+    def _submit_store(
         self,
         job_id: int,
         device_ptrs: DevicePointers,
         cpu_spec: CPULoadStoreSpec,
-        *,
-        store: bool,
     ) -> None:
         start = time.perf_counter()
         num_bytes = 0
-        for gpu_ids, chunks, subs in self._slices(device_ptrs, cpu_spec, store=store):
-            if store:
-                num_bytes += self._store(gpu_ids, chunks, subs)
-            else:
-                num_bytes += self._load(gpu_ids, chunks, subs)
-        self._finished.append(
-            TransferResult(
-                job_id=job_id,
-                success=True,
-                transfer_size=num_bytes,
-                transfer_time=time.perf_counter() - start,
-            )
+        for gpu_ids, chunks, subs in self._slices(device_ptrs, cpu_spec, store=True):
+            num_bytes += self._store(gpu_ids, chunks, subs)
+        self._finish_now(job_id, num_bytes, start)
+
+    def _submit_load(
+        self,
+        job_id: int,
+        device_ptrs: DevicePointers,
+        cpu_spec: CPULoadStoreSpec,
+    ) -> None:
+        started = time.perf_counter()
+        in_flight: _ScheduledSlice | None = None
+        total = 0
+        for gpu_ids, chunks, subs in self._slices(device_ptrs, cpu_spec, store=False):
+            if in_flight is not None:
+                # The next slice's rows would otherwise stack on this one.
+                _await_load_fences(in_flight.fences)
+                in_flight.release()
+            in_flight = self._schedule_load(gpu_ids, chunks, subs)
+            total += in_flight.num_bytes
+        if in_flight is None:
+            self._finish_now(job_id, 0, started)
+            return
+        job = _PendingLoad(
+            job_id=job_id,
+            rows=in_flight.rows,
+            fences=in_flight.fences,
+            num_bytes=total,
+            started=started,
         )
+        self._loads[job_id] = job
+        self._queue.append(job)
+        self._arm_load(job)
+
+    def _arm_load(self, job: _PendingLoad) -> None:
+        """Wait for the tail slice off the submitter so submit can return."""
+
+        def finish() -> None:
+            try:
+                _await_load_fences(job.fences)
+                job.success = True
+            except Exception:
+                logger.exception("KV offload load job %s failed", job.job_id)
+                job.success = False
+            finally:
+                job.finished_at = time.perf_counter()
+                # The kernel has finished reading these, or it failed.
+                job.rows.clear()
+                job.fences.clear()
+                job.ready.set()
+
+        threading.Thread(
+            target=finish,
+            name=f"metal-kv-load-{job.job_id}",
+            daemon=True,
+        ).start()
 
     def _slices(self, device_ptrs: DevicePointers, cpu_spec, *, store: bool):
         """Validate a transfer and yield it in slices of (gpu, chunk, sub-slot).
@@ -248,30 +375,58 @@ class MetalKVOffloadWorker(OffloadingWorker):
             moved += data.nbytes
         return moved
 
-    def _load(self, gpu_ids, chunks, subs) -> int:
-        """Scatter host rows into the pages.
+    def _schedule_load(self, gpu_ids, chunks, subs) -> _ScheduledSlice:
+        """Scatter host rows into the pages and commit that work.
 
-        The scatter reads the current page view, so it runs after any pending
-        native write to these blocks, including stale zeroing.
+        The scatter reads the current page view, so it is ordered after any
+        pending native write to these blocks, including stale zeroing. The
+        returned rows and fences stay referenced by the in-flight load until
+        the commit has signaled.
         """
         moved = 0
-        rows = []
+        rows: list[mx.array] = []
         for host in self._host:
-            # Fancy indexing copies, so the pool row is free once this returns.
+            # Fancy indexing copies, so the pool row may be reused once this
+            # returns. The array built from that copy is what the kernel reads.
             host_rows = host[chunks, subs]
             rows.append(mx.array(host_rows))
             moved += host_rows.nbytes
         self.storage.scatter_rows(rows, gpu_ids)
-        mx.eval(*self.storage.pages)
-        return moved
+        # Page assignment already chained mx.depends onto these buffers.
+        # Snapshot this generation; later steps replace storage.buffers.
+        fences = list(self.storage.buffers)
+        if fences:
+            mx.async_eval(*fences)
+        return _ScheduledSlice(rows=rows, fences=fences, num_bytes=moved)
 
     def get_finished(self) -> list[TransferResult]:
-        finished = self._finished
-        self._finished = []
+        finished: list[TransferResult] = []
+        kept: deque[_Done | _PendingLoad] = deque()
+        load_blocked = False
+        for item in self._queue:
+            if isinstance(item, _PendingLoad):
+                if load_blocked or not item.ready.is_set():
+                    load_blocked = True
+                    kept.append(item)
+                    continue
+                self._loads.pop(item.job_id, None)
+                finished.append(item.to_result())
+                continue
+            finished.append(item.result)
+        self._queue = kept
         return finished
 
     def wait(self, job_ids: set[int]) -> None:
-        pass  # transfers complete in submit_*
+        """Block until these loads have signaled.
+
+        The connector calls this for expedited loads before the same step's
+        forward. A job that already finished, or was never submitted, is not
+        an error.
+        """
+        for job_id in job_ids:
+            job = self._loads.get(job_id)
+            if job is not None:
+                job.ready.wait()
 
     def release_host_pool(self) -> None:
         if self.region is not None:
@@ -282,6 +437,11 @@ class MetalKVOffloadWorker(OffloadingWorker):
             self.region.reuse_pages()
 
     def shutdown(self) -> None:
+        # The tail slice's kernel may still be reading its source rows.
+        for job in list(self._loads.values()):
+            job.ready.wait()
+        self._loads.clear()
+        self._queue.clear()
         self._host.clear()
         if self.region is not None:
             self.region.cleanup()
