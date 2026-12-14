@@ -92,6 +92,7 @@ def test_store_placement_matches_cuda(
     # Load back from the CUDA-verified layout, pinning both directions.
     zero_blocks(storage, gpu_blocks)
     assert worker.submit_load(2, CPULoadStoreSpec(cpu_blocks), ptrs)
+    worker.wait({2})
     assert [r.job_id for r in worker.get_finished()] == [2]
     for a, b in zip(original, snapshot_blocks(storage, gpu_blocks), strict=True):
         np.testing.assert_array_equal(a, b)

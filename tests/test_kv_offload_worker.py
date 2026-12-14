@@ -3,6 +3,8 @@
 
 import hashlib
 import json
+import threading
+import time
 from dataclasses import replace
 from types import SimpleNamespace
 from unittest.mock import MagicMock
@@ -44,6 +46,7 @@ from tests.kv_offload_helpers import (
 )
 from tests.tiny_configs import TINY_QWEN3_CONFIG
 from vllm_metal.config import reset_config
+from vllm_metal.v1.kv_offload import worker as kv_worker
 from vllm_metal.v1.kv_offload.connector import MetalOffloadingConnector
 from vllm_metal.v1.kv_offload.shared_region import MetalSharedOffloadRegion
 
@@ -72,6 +75,8 @@ def _roundtrip(
     assert worker.submit_store(1, ptrs, CPULoadStoreSpec(cpu_chunks))
     zero_blocks(storage, gpu_blocks)
     assert worker.submit_load(2, CPULoadStoreSpec(cpu_chunks), ptrs)
+    # The load is finished once its scatter fence has been waited on.
+    worker.wait({2})
     assert [r.job_id for r in worker.get_finished()] == [1, 2]
 
     for a, b in zip(original, snapshot_blocks(storage, gpu_blocks), strict=True):
@@ -155,6 +160,7 @@ def test_transfers_are_sliced() -> None:
 
 def test_expedited_load_is_finished_when_waited_on() -> None:
     # vLLM's synchronous loads submit with expedited=True, then wait.
+    # wait() is what makes the scatter visible to this step's forward.
     storage = make_storage()
     worker = make_worker(storage, blocks_per_chunk=1, num_cpu_chunks=16)
     randomize(storage)
@@ -169,6 +175,97 @@ def test_expedited_load_is_finished_when_waited_on() -> None:
     assert [r.job_id for r in worker.get_finished()] == [1, 2]
     for a, b in zip(original, snapshot_blocks(storage, [5, 2]), strict=True):
         np.testing.assert_array_equal(a, b)
+
+
+class _HeldFence:
+    """Stall the load-completion wait so a test can observe the in-flight job."""
+
+    def __init__(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        self._gate = threading.Event()
+        self.entered = threading.Event()
+        real_await = kv_worker._await_load_fences
+
+        def blocked(fences: list) -> None:
+            self.entered.set()
+            if not self._gate.wait(30):
+                raise TimeoutError("load fence gate was not released")
+            real_await(fences)
+
+        monkeypatch.setattr(kv_worker, "_await_load_fences", blocked)
+
+    def release(self) -> None:
+        self._gate.set()
+
+
+def _load_blocked_on_its_fence(monkeypatch: pytest.MonkeyPatch):
+    """Store, then load, and return once the completion wait is inside the gate.
+
+    Submission has returned; the scatter fence has not been observed yet.
+    """
+    gate = _HeldFence(monkeypatch)
+    storage = make_storage()
+    worker = make_worker(storage)
+    randomize(storage)
+    ptrs = device_ptrs(worker, [5, 2])
+    assert worker._blocks_per_slice >= 2
+    assert worker.submit_store(1, ptrs, CPULoadStoreSpec([0, 1]))
+    zero_blocks(storage, [5, 2])
+    assert worker.submit_load(2, CPULoadStoreSpec([0, 1]), ptrs)
+    if not gate.entered.wait(5):
+        gate.release()
+        raise AssertionError("submit_load returned without arming the fence wait")
+    return worker, gate, ptrs
+
+
+def test_get_finished_reports_a_load_only_after_its_fence(monkeypatch) -> None:
+    """get_finished must not tell the scheduler the KV is ready early."""
+    worker, gate, _ptrs = _load_blocked_on_its_fence(monkeypatch)
+    try:
+        assert [r.job_id for r in worker.get_finished()] == [1]
+        assert 2 in worker._loads
+    finally:
+        gate.release()
+
+    worker.wait({2})
+    (result,) = worker.get_finished()
+    assert result.job_id == 2 and result.success
+
+
+def test_load_source_rows_live_until_the_fence_is_awaited(monkeypatch) -> None:
+    """The mx.arrays copied from the host pool outlive the scatter read."""
+    worker, gate, _ptrs = _load_blocked_on_its_fence(monkeypatch)
+    try:
+        assert worker._loads[2].rows
+    finally:
+        gate.release()
+
+    worker.wait({2})
+    job = worker._loads[2]
+    assert job.rows == [] and job.success
+
+
+def test_store_completion_is_not_held_behind_an_in_flight_load(monkeypatch) -> None:
+    """A store submitted while a load is open is still reported."""
+    worker, gate, ptrs = _load_blocked_on_its_fence(monkeypatch)
+    try:
+        assert worker.submit_store(3, ptrs, CPULoadStoreSpec([2, 3]))
+        assert [r.job_id for r in worker.get_finished()] == [1, 3]
+    finally:
+        gate.release()
+    worker.wait({2})
+
+
+def _poll_finished_recving(connector, timeout: float = 10.0):
+    """Poll until an async load is reported. Earlier polls may carry stores."""
+    deadline = time.monotonic() + timeout
+    recving: set[str] = set()
+    while time.monotonic() < deadline:
+        _sending, got = connector.get_finished(set())
+        recving |= got
+        if recving:
+            return set(), recving
+        time.sleep(0.001)
+    raise AssertionError("async load was not reported finished")
 
 
 def test_load_peak_memory_is_bounded() -> None:
@@ -208,6 +305,9 @@ def test_load_reaches_the_storage_allocation() -> None:
     assert worker.submit_load(
         2, CPULoadStoreSpec([0, 1, 2]), device_ptrs(worker, blocks)
     )
+    # A raw torch read does not go through the MLX graph, so it is only valid
+    # once wait has observed the scatter fence.
+    worker.wait({2})
     np.testing.assert_array_equal(_backing_bytes(storage), before)
 
 
@@ -271,6 +371,7 @@ def test_transfer_size_counts_every_page_byte() -> None:
     assert worker.submit_load(
         2, CPULoadStoreSpec([0, 2]), device_ptrs(worker, blocks, 1)
     )
+    worker.wait({2})
     assert [r.transfer_size for r in worker.get_finished()] == [expected, expected]
 
 
@@ -497,7 +598,7 @@ class TestConnectorRegistration:
         connector, storage, _ = offloading
 
         original, restored = _store_then_load(connector, storage, [5, 2, 7], [0, 1, 2])
-        finished = connector.get_finished(set())
+        finished = _poll_finished_recving(connector)
         worker_meta = connector.build_connector_worker_meta()
 
         for a, b in zip(original, restored, strict=True):
