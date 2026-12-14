@@ -130,6 +130,7 @@ def test_mla_latent_cache_reads_loaded_rows() -> None:
     mx.eval(*cache.latent_caches)
     assert not np.array_equal(np.array(cache.latent_caches[0][block]), written[0])
     assert worker.submit_load(2, CPULoadStoreSpec([0]), device_ptrs(worker, [block]))
+    worker.wait({2})
 
     for latent, expected in zip(cache.latent_caches, written, strict=True):
         np.testing.assert_array_equal(np.array(latent[block]), expected)
@@ -284,6 +285,7 @@ def test_load_peak_memory_is_bounded() -> None:
     mx.reset_peak_memory()
     base = mx.get_active_memory()
     assert worker.submit_load(2, CPULoadStoreSpec(blocks), device_ptrs(worker, blocks))
+    worker.wait({2})
     assert mx.get_peak_memory() - base < job // 4
 
 
@@ -323,7 +325,8 @@ def test_load_is_ordered_after_pending_zeroing() -> None:
 
     storage.zero_blocks(blocks)  # deliberately not evaluated
     assert worker.submit_load(2, CPULoadStoreSpec([0, 1]), device_ptrs(worker, blocks))
-    mx.eval(*storage.buffers)
+    # submit commits the lazy zero, then the load thread scatters after it.
+    worker.wait({2})
 
     for a, b in zip(original, snapshot_blocks(storage, blocks), strict=True):
         np.testing.assert_array_equal(a, b)
@@ -451,6 +454,7 @@ def test_shared_pool_roundtrip_for_different_group_rows() -> None:
     assert worker.submit_store(1, pointers, cpu)
     zero_blocks(storage, block_ids)
     assert worker.submit_load(2, cpu, pointers)
+    worker.wait({2})
 
     for actual, want in zip(snapshot_blocks(storage, block_ids), expected, strict=True):
         np.testing.assert_array_equal(actual, want)
@@ -564,6 +568,9 @@ def _store_then_load(connector, storage, blocks, chunks):
         OffloadingConnectorMetadata(load_jobs={2: load}, store_jobs={})
     )
     connector.start_load_kv(None)
+    # Async loads are not waited on inside start_load_kv. The bytes are
+    # visible once this job's fence has been awaited.
+    connector.connector_worker.worker.wait({2})
     return original, snapshot_blocks(storage, blocks)
 
 

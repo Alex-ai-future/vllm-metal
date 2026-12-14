@@ -117,7 +117,7 @@ class GDNStateScatterPrimitive : public Primitive {
 
 array gdn_state_scatter_primitive_fn(
     const array& pool, const array& src, const array& dst_ids,
-    bool zero, bool paged) {
+    bool zero, bool paged, std::optional<Stream> stream) {
   if (pool.ndim() < (paged ? 3 : 2)) {
     throw std::runtime_error(
         "gdn_state_scatter: pool must be [num_slots, ...] or "
@@ -157,8 +157,11 @@ array gdn_state_scatter_primitive_fn(
   // Never materialize the destination: that would break shared cache storage.
   auto contiguous_src = zero ? pool : contiguous(src);
   auto contiguous_ids = contiguous(dst_ids);
+  // Default stays the calling thread's GPU stream. A caller that passes a
+  // stream (a new_thread_unsafe_stream, for the offload worker) submits
+  // there instead; other callers keep their current order.
   auto prim = std::make_shared<GDNStateScatterPrimitive>(
-      default_stream(Device::gpu), zero, paged);
+      stream.value_or(default_stream(Device::gpu)), zero, paged);
   return array::make_arrays(
       {pool.shape()}, {pool.dtype()}, prim,
       {pool, contiguous_src, contiguous_ids})[0];

@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import threading
 from bisect import bisect_right
 from collections.abc import Sequence
 from types import SimpleNamespace
@@ -131,8 +132,13 @@ class CacheViews(Sequence[mx.array]):
     def __setitem__(self, index: int, value: mx.array) -> None:
         # Native writes alias their input. Track the write on its region so
         # sibling views, including aliases with a different dtype, see it.
+        # The lock covers the read-modify-write: the offload worker publishes
+        # a load onto the same slot from another thread.
         region = self.descriptors[index][0]
-        self.storage.buffers[region] = mx.depends(self.storage.buffers[region], [value])
+        with self.storage.buffer_lock:
+            self.storage.buffers[region] = mx.depends(
+                self.storage.buffers[region], [value]
+            )
 
     def gather_rows(self, index: int, ids: mx.array) -> mx.array:
         """Read selected rows from a layer's shared-pool view."""
@@ -145,6 +151,9 @@ class KVCacheStorage:
 
     def __init__(self, config: KVCacheConfig):
         self.config = config
+        # Serializes buffer rebinding across the forward thread and the
+        # offload worker's load thread.
+        self.buffer_lock = threading.Lock()
         self.specs = {
             name: spec
             for group in config.kv_cache_groups
@@ -237,7 +246,8 @@ class KVCacheStorage:
 
     def depend(self, arrays: Sequence[mx.array]) -> None:
         if arrays:
-            self.buffers = mx.depends(self.buffers, list(arrays))
+            with self.buffer_lock:
+                self.buffers = mx.depends(self.buffers, list(arrays))
 
     def views(self, tensors: Sequence[torch.Tensor]) -> CacheViews:
         return CacheViews(self, tensors)

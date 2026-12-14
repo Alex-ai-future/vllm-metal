@@ -209,7 +209,8 @@ std::tuple<array, array> reshape_and_cache_primitive_fn(
     const array& slot_mapping);
 array gdn_state_scatter_primitive_fn(
     const array& pool, const array& src, const array& dst_ids,
-    bool zero = false, bool paged = false);
+    bool zero = false, bool paged = false,
+    std::optional<Stream> stream = std::nullopt);
 array mla_paged_attention_primitive_fn(
     const array& q_nope,
     const array& q_pe,

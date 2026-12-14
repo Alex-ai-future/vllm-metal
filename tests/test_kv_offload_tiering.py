@@ -81,6 +81,7 @@ def test_memoryview_round_trips_chunk_rows(turboquant: bool) -> None:
 
         zero_blocks(storage, [3, 4])
         assert worker.submit_load(2, CPULoadStoreSpec([3]), device_ptrs(worker, [3, 4]))
+        worker.wait({2})
         for a, b in zip(original, snapshot_blocks(storage, [3, 4]), strict=True):
             np.testing.assert_array_equal(a, b)
     finally:
@@ -208,6 +209,7 @@ def test_released_pool_round_trips_after_reuse() -> None:
 
         zero_blocks(storage, [3, 4])
         assert worker.submit_load(3, CPULoadStoreSpec([1]), ptrs)
+        worker.wait({3})
         for a, b in zip(original, snapshot_blocks(storage, [3, 4]), strict=True):
             np.testing.assert_array_equal(a, b)
     finally:
