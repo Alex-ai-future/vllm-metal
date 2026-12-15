@@ -3,6 +3,8 @@
 
 import hashlib
 import json
+import threading
+import time
 from dataclasses import replace
 from types import SimpleNamespace
 from unittest.mock import MagicMock
@@ -44,6 +46,7 @@ from tests.kv_offload_helpers import (
 )
 from tests.tiny_configs import TINY_QWEN3_CONFIG
 from vllm_metal.config import reset_config
+from vllm_metal.v1.kv_offload import worker as kv_worker
 from vllm_metal.v1.kv_offload.connector import MetalOffloadingConnector
 from vllm_metal.v1.kv_offload.shared_region import MetalSharedOffloadRegion
 
@@ -70,8 +73,14 @@ def _roundtrip(
     ptrs = device_ptrs(worker, gpu_blocks, block_index)
 
     assert worker.submit_store(1, ptrs, CPULoadStoreSpec(cpu_chunks))
+    # The gather is ordered before this write; the host pool is ready
+    # before the load reads it.
+    worker.make_compute_wait({1})
     zero_blocks(storage, gpu_blocks)
+    worker.wait({1})
     assert worker.submit_load(2, CPULoadStoreSpec(cpu_chunks), ptrs)
+    # The load is finished once its scatter fence has been waited on.
+    worker.wait({2})
     assert [r.job_id for r in worker.get_finished()] == [1, 2]
 
     for a, b in zip(original, snapshot_blocks(storage, gpu_blocks), strict=True):
@@ -121,10 +130,13 @@ def test_mla_latent_cache_reads_loaded_rows() -> None:
     written = [np.array(latent[block]) for latent in cache.latent_caches]
 
     assert worker.submit_store(1, device_ptrs(worker, [block]), CPULoadStoreSpec([0]))
+    worker.make_compute_wait({1})
     zero_blocks(storage, [block])
+    worker.wait({1})
     mx.eval(*cache.latent_caches)
     assert not np.array_equal(np.array(cache.latent_caches[0][block]), written[0])
     assert worker.submit_load(2, CPULoadStoreSpec([0]), device_ptrs(worker, [block]))
+    worker.wait({2})
 
     for latent, expected in zip(cache.latent_caches, written, strict=True):
         np.testing.assert_array_equal(np.array(latent[block]), expected)
@@ -155,13 +167,16 @@ def test_transfers_are_sliced() -> None:
 
 def test_expedited_load_is_finished_when_waited_on() -> None:
     # vLLM's synchronous loads submit with expedited=True, then wait.
+    # wait() is what makes the scatter visible to this step's forward.
     storage = make_storage()
     worker = make_worker(storage, blocks_per_chunk=1, num_cpu_chunks=16)
     randomize(storage)
     original = snapshot_blocks(storage, [5, 2])
     ptrs = device_ptrs(worker, [5, 2])
     assert worker.submit_store(1, ptrs, CPULoadStoreSpec([0, 1]))
+    worker.make_compute_wait({1})
     zero_blocks(storage, [5, 2])
+    worker.wait({1})
 
     assert worker.submit_load(2, CPULoadStoreSpec([0, 1]), ptrs, expedited=True)
     worker.wait({2})
@@ -169,6 +184,109 @@ def test_expedited_load_is_finished_when_waited_on() -> None:
     assert [r.job_id for r in worker.get_finished()] == [1, 2]
     for a, b in zip(original, snapshot_blocks(storage, [5, 2]), strict=True):
         np.testing.assert_array_equal(a, b)
+
+
+def _job(worker, job_id: int):
+    for job in worker._queue:
+        if job.job_id == job_id:
+            return job
+    raise AssertionError(f"job {job_id} is not queued")
+
+
+class _HeldFence:
+    """Stall one direction's fence wait so a test can observe the in-flight job."""
+
+    def __init__(self, monkeypatch: pytest.MonkeyPatch, thread_name: str) -> None:
+        self._gate = threading.Event()
+        self.entered = threading.Event()
+        real_await = kv_worker._await_fences
+
+        def blocked(fences: list) -> None:
+            if threading.current_thread().name != thread_name:
+                real_await(fences)
+                return
+            self.entered.set()
+            if not self._gate.wait(30):
+                raise TimeoutError(f"{thread_name} fence gate was not released")
+            real_await(fences)
+
+        monkeypatch.setattr(kv_worker, "_await_fences", blocked)
+
+    def release(self) -> None:
+        self._gate.set()
+
+
+def _load_blocked_on_its_fence(monkeypatch: pytest.MonkeyPatch):
+    """Store, then load, and return once the completion wait is inside the gate.
+
+    Submission has returned; the scatter fence has not been observed yet.
+    """
+    gate = _HeldFence(monkeypatch, "metal-kv-load")
+    storage = make_storage()
+    worker = make_worker(storage)
+    randomize(storage)
+    ptrs = device_ptrs(worker, [5, 2])
+    assert worker._blocks_per_slice >= 2
+    assert worker.submit_store(1, ptrs, CPULoadStoreSpec([0, 1]))
+    worker.wait({1})
+    zero_blocks(storage, [5, 2])
+    assert worker.submit_load(2, CPULoadStoreSpec([0, 1]), ptrs)
+    if not gate.entered.wait(5):
+        gate.release()
+        raise AssertionError("submit_load returned without arming the fence wait")
+    return worker, gate, ptrs
+
+
+def test_get_finished_reports_a_load_only_after_its_fence(monkeypatch) -> None:
+    """get_finished must not tell the scheduler the KV is ready early."""
+    worker, gate, _ptrs = _load_blocked_on_its_fence(monkeypatch)
+    try:
+        assert [r.job_id for r in worker.get_finished()] == [1]
+        assert _job(worker, 2).job_id == 2
+    finally:
+        gate.release()
+
+    worker.wait({2})
+    (result,) = worker.get_finished()
+    assert result.job_id == 2 and result.success
+
+
+def test_load_source_rows_live_until_the_fence_is_awaited(monkeypatch) -> None:
+    """The mx.arrays copied from the host pool outlive the scatter read."""
+    worker, gate, _ptrs = _load_blocked_on_its_fence(monkeypatch)
+    try:
+        assert _job(worker, 2).rows
+    finally:
+        gate.release()
+
+    worker.wait({2})
+    job = _job(worker, 2)
+    assert job.rows == [] and job.success
+
+
+def test_store_completion_is_not_held_behind_an_in_flight_load(monkeypatch) -> None:
+    """A store submitted while a load is open is still reported."""
+    worker, gate, ptrs = _load_blocked_on_its_fence(monkeypatch)
+    try:
+        assert worker.submit_store(3, ptrs, CPULoadStoreSpec([2, 3]))
+        worker.wait({3})
+        assert [r.job_id for r in worker.get_finished()] == [1, 3]
+    finally:
+        gate.release()
+    worker.wait({2})
+
+
+def _poll_finished_recving(connector, timeout: float = 10.0):
+    """Poll until an async load is reported. Earlier polls may carry stores."""
+    deadline = time.monotonic() + timeout
+    recving: set[str] = set()
+    while time.monotonic() < deadline:
+        _sending, got = connector.get_finished(set())
+        recving |= got
+        if recving:
+            return set(), recving
+        time.sleep(0.001)
+    raise AssertionError("async load was not reported finished")
 
 
 def test_load_peak_memory_is_bounded() -> None:
@@ -182,11 +300,13 @@ def test_load_peak_memory_is_bounded() -> None:
     job = gpu_block_bytes(storage) * len(blocks)
     randomize(storage)
     assert worker.submit_store(1, device_ptrs(worker, blocks), CPULoadStoreSpec(blocks))
+    worker.wait({1})
     zero_blocks(storage, blocks)
 
     mx.reset_peak_memory()
     base = mx.get_active_memory()
     assert worker.submit_load(2, CPULoadStoreSpec(blocks), device_ptrs(worker, blocks))
+    worker.wait({2})
     assert mx.get_peak_memory() - base < job // 4
 
 
@@ -202,12 +322,17 @@ def test_load_reaches_the_storage_allocation() -> None:
     assert worker.submit_store(
         1, device_ptrs(worker, blocks), CPULoadStoreSpec([0, 1, 2])
     )
+    worker.make_compute_wait({1})
     zero_blocks(storage, blocks)
+    worker.wait({1})
     assert not np.array_equal(_backing_bytes(storage), before)
 
     assert worker.submit_load(
         2, CPULoadStoreSpec([0, 1, 2]), device_ptrs(worker, blocks)
     )
+    # A raw torch read does not go through the MLX graph, so it is only valid
+    # once wait has observed the scatter fence.
+    worker.wait({2})
     np.testing.assert_array_equal(_backing_bytes(storage), before)
 
 
@@ -220,10 +345,13 @@ def test_load_is_ordered_after_pending_zeroing() -> None:
     blocks = [2, 5]
     original = snapshot_blocks(storage, blocks)
     assert worker.submit_store(1, device_ptrs(worker, blocks), CPULoadStoreSpec([0, 1]))
+    worker.make_compute_wait({1})
 
     storage.zero_blocks(blocks)  # deliberately not evaluated
+    worker.wait({1})
     assert worker.submit_load(2, CPULoadStoreSpec([0, 1]), device_ptrs(worker, blocks))
-    mx.eval(*storage.buffers)
+    # submit commits the lazy zero, then the load thread scatters after it.
+    worker.wait({2})
 
     for a, b in zip(original, snapshot_blocks(storage, blocks), strict=True):
         np.testing.assert_array_equal(a, b)
@@ -241,23 +369,36 @@ def test_pool_mirrors_every_cache_byte(kind: str) -> None:
     assert mirrored * storage.config.num_blocks == storage.nbytes
 
 
-def test_store_snapshots_the_host_pool() -> None:
-    """MLX is lazy: a store must copy the bytes it was called with, or it
-    could land the next step's KV instead."""
+def test_make_compute_wait_snapshots_bytes_before_a_later_write(monkeypatch) -> None:
+    """A flushed store gathers the bytes it was submitted with.
+
+    The gather fence is held open, then the blocks are zeroed. The host pool
+    still receives the pre-zero bytes: make_compute_wait ordered the zero
+    behind the gather.
+    """
     storage = make_storage()
     worker = make_worker(storage)
     randomize(storage)
     gpu_blocks, cpu_chunks = [5, 2], [0, 1]
-    assert worker.submit_store(
-        1, device_ptrs(worker, gpu_blocks), CPULoadStoreSpec(cpu_chunks)
-    )
-    pooled = [host[cpu_chunks, 0].copy() for host in worker._host]
+    original = snapshot_blocks(storage, gpu_blocks)
+    gate = _HeldFence(monkeypatch, "metal-kv-store")
+    try:
+        assert worker.submit_store(
+            1, device_ptrs(worker, gpu_blocks), CPULoadStoreSpec(cpu_chunks)
+        )
+        if not gate.entered.wait(5):
+            raise AssertionError("submit_store returned without arming the fence")
+        assert worker.get_finished() == []
+        worker.make_compute_wait({1})
+        zero_blocks(storage, gpu_blocks)
+    finally:
+        gate.release()
 
-    zero_blocks(storage, gpu_blocks)
-
-    for host, before in zip(worker._host, pooled, strict=True):
-        assert before.any()
-        np.testing.assert_array_equal(host[cpu_chunks, 0], before)
+    worker.wait({1})
+    for host, rows in zip(worker._host, original, strict=True):
+        stored = np.ascontiguousarray(rows).view(np.uint8).reshape(len(gpu_blocks), -1)
+        assert stored.any()
+        np.testing.assert_array_equal(host[cpu_chunks, 0], stored)
 
 
 def test_transfer_size_counts_every_page_byte() -> None:
@@ -268,15 +409,18 @@ def test_transfer_size_counts_every_page_byte() -> None:
     assert worker.submit_store(
         1, device_ptrs(worker, blocks, 1), CPULoadStoreSpec([0, 2])
     )
+    worker.wait({1})
     assert worker.submit_load(
         2, CPULoadStoreSpec([0, 2]), device_ptrs(worker, blocks, 1)
     )
+    worker.wait({2})
     assert [r.transfer_size for r in worker.get_finished()] == [expected, expected]
 
 
 def test_empty_group_is_a_noop() -> None:
     worker = make_worker(make_storage())
     assert worker.submit_store(1, device_ptrs(worker, []), CPULoadStoreSpec([]))
+    worker.wait({1})
     (result,) = worker.get_finished()
     assert result.success and result.transfer_size == 0
 
@@ -325,6 +469,7 @@ def test_block_id_bounds_are_exact() -> None:
             worker.submit_store(1, device_ptrs(worker, [0]), CPULoadStoreSpec(bad))
     assert worker.get_finished() == []
     assert worker.submit_store(1, device_ptrs(worker, [n - 1]), CPULoadStoreSpec([3]))
+    worker.wait({1})
 
 
 def test_multi_group_device_pointers_raise() -> None:
@@ -348,8 +493,11 @@ def test_shared_pool_roundtrip_for_different_group_rows() -> None:
     cpu = CPULoadStoreSpec([2, 1])
 
     assert worker.submit_store(1, pointers, cpu)
+    worker.make_compute_wait({1})
     zero_blocks(storage, block_ids)
+    worker.wait({1})
     assert worker.submit_load(2, cpu, pointers)
+    worker.wait({2})
 
     for actual, want in zip(snapshot_blocks(storage, block_ids), expected, strict=True):
         np.testing.assert_array_equal(actual, want)
@@ -459,10 +607,15 @@ def _store_then_load(connector, storage, blocks, chunks):
         )
     )
     zero_blocks(storage, blocks)
+    # The scheduler does not load a chunk until its store has finished.
+    connector.connector_worker.worker.wait({1})
     connector.bind_connector_metadata(
         OffloadingConnectorMetadata(load_jobs={2: load}, store_jobs={})
     )
     connector.start_load_kv(None)
+    # Async loads are not waited on inside start_load_kv. The bytes are
+    # visible once this job's fence has been awaited.
+    connector.connector_worker.worker.wait({2})
     return original, snapshot_blocks(storage, blocks)
 
 
@@ -497,7 +650,7 @@ class TestConnectorRegistration:
         connector, storage, _ = offloading
 
         original, restored = _store_then_load(connector, storage, [5, 2, 7], [0, 1, 2])
-        finished = connector.get_finished(set())
+        finished = _poll_finished_recving(connector)
         worker_meta = connector.build_connector_worker_meta()
 
         for a, b in zip(original, restored, strict=True):

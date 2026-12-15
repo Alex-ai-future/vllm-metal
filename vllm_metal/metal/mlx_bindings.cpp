@@ -254,7 +254,7 @@ NB_MODULE(_paged_ops, m) {
         "Pass 1 for pre-scaled logits and 0 for greedy selection.");
   m.def("gdn_state_scatter", &gdn_state_scatter_primitive_fn,
         nb::arg("pool"), nb::arg("src"), nb::arg("dst_ids"), nb::arg("zero") = false,
-        nb::arg("paged") = false,
+        nb::arg("paged") = false, nb::arg("stream") = nb::none(),
         "In-place row scatter into a slot-indexed GDN state pool. Writes "
         "src[i] into pool[dst_ids[i]] without MLX's whole-pool copy preamble; "
         "source rows and indices are made contiguous; destination strides and "
@@ -262,7 +262,9 @@ NB_MODULE(_paged_ops, m) {
         "reference. dst_ids must be distinct int32 slots; src is "
         "[n, *pool.shape[1:]] with pool's dtype. With paged=True, pool is "
         "[num_blocks, block_size, ...], src is [n, *pool.shape[2:]], and "
-        "dst_ids address flattened token slots while preserving page padding.");
+        "dst_ids address flattened token slots while preserving page padding. "
+        "stream, when set, is the stream the primitive runs on; the default "
+        "is the calling thread's GPU stream.");
 
   // Private numerical-test entry: bypass only the performance selector, never
   // mutate process-wide policy or expose an override on the production API.

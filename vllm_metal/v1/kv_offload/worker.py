@@ -1,17 +1,34 @@
 # SPDX-License-Identifier: Apache-2.0
 """OffloadingWorker moving KV chunks between ``KVCacheStorage`` and the host pool.
 
-Transfers run synchronously in ``submit_store``/``submit_load``. Upstream
-resolves their blocks to device pointers; the worker turns those back into
+Upstream resolves blocks to device pointers; the worker turns those back into
 block ids and moves whole pages of ``storage.pages``, the regions of vLLM's KV
 allocation, through MLX. Loads write with the native scatter, as
 ``KVCacheStorage.copy_blocks`` does: an MLX index-assign on a page view never
 reaches the buffer.
+
+``submit_store`` and ``submit_load`` append one job to a single queue and
+return. Two threads drain it, one per direction, each on a stream that
+thread alone encodes. A thread copies one slice of at most 256 MiB, waits
+for that slice's fence, drops the slice, and only then starts the next. A
+store then writes the gathered rows into the host pool; the job becomes
+ready only after that write, which is what the disk tier reads. A load
+scatters onto the cache and becomes ready after its last slice.
+
+``wait`` blocks until those jobs are ready. The connector calls it for the
+sync loads this step's forward will read. ``make_compute_wait`` is the store
+fence: for the newest flushed store it publishes the last slice's gather as
+a dependency of the cache buffers, so this step's writes of those blocks
+run after the gather. The forward thread waits only until that last slice
+has been queued.
 """
 
 from __future__ import annotations
 
+import threading
 import time
+from collections import deque
+from dataclasses import dataclass, field
 
 import mlx.core as mx
 import numpy as np
@@ -33,6 +50,62 @@ logger = init_logger(__name__)
 
 # Caps the transient one gather or scatter holds.
 _SLICE_BYTES = 256 << 20
+
+
+def _await_fences(fences: list[mx.array]) -> None:
+    """Block until these scheduled arrays are available.
+
+    ``mx.async_eval`` has already committed them. ``mx.eval`` on an array that
+    is no longer unscheduled only waits for its event.
+    """
+    if fences:
+        mx.eval(*fences)
+
+
+@dataclass
+class _Pending:
+    """One load or store, in submission order on ``_queue``.
+
+    ``slices`` are numpy index triples. ``rows`` are the arrays the slice in
+    flight is still reading. A store's ``fences`` are its last gather,
+    published before that slice is awaited so ``make_compute_wait`` can order
+    a later write behind it. ``ready`` is set after the load's last fence, or
+    after the store's host-pool write.
+    """
+
+    job_id: int
+    store: bool
+    slices: list[tuple[np.ndarray, np.ndarray, np.ndarray]]
+    started: float
+    rows: list[mx.array] = field(default_factory=list)
+    fences: list[mx.array] = field(default_factory=list)
+    num_bytes: int = 0
+    launched: bool = False
+    gather_ready: threading.Event = field(default_factory=threading.Event)
+    ready: threading.Event = field(default_factory=threading.Event)
+    success: bool = False
+    finished_at: float = 0.0
+
+    def to_result(self) -> TransferResult:
+        if not self.success:
+            return TransferResult(job_id=self.job_id, success=False)
+        return TransferResult(
+            job_id=self.job_id,
+            success=True,
+            transfer_size=self.num_bytes,
+            transfer_time=self.finished_at - self.started,
+        )
+
+
+@dataclass
+class _ScheduledSlice:
+    rows: list[mx.array]
+    fences: list[mx.array]
+    num_bytes: int
+
+    def release(self) -> None:
+        self.rows.clear()
+        self.fences.clear()
 
 
 class MetalKVOffloadWorker(OffloadingWorker):
@@ -58,7 +131,13 @@ class MetalKVOffloadWorker(OffloadingWorker):
         self.blocks_per_chunk = blocks_per_chunk
         self.num_cpu_chunks = num_cpu_chunks
         self.region: MetalSharedOffloadRegion | None = region
-        self._finished: list[TransferResult] = []
+        # Submission order. A thread claims the next unlaunched job of its
+        # direction. ``get_finished`` may emit one direction while the other
+        # is still open, and it will not emit a later job ahead of an earlier
+        # one of the same direction.
+        self._queue: deque[_Pending] = deque()
+        self._cv = threading.Condition()
+        self._stop = False
         self._num_gpu_blocks = int(storage.config.num_blocks)
 
         # The pool lives in the shared region so the disk tier reads the same
@@ -95,6 +174,26 @@ class MetalKVOffloadWorker(OffloadingWorker):
             blocks_per_chunk,
             len(self._host),
         )
+        # Each stream is encoded only by its loop. Forward stays on this
+        # thread's default stream. new_thread_unsafe_stream is visible from
+        # the worker thread; its encoder must not be encoded from two
+        # threads at once.
+        self._load_stream = mx.new_thread_unsafe_stream(mx.gpu)
+        self._store_stream = mx.new_thread_unsafe_stream(mx.gpu)
+        self._loader = threading.Thread(
+            target=self._loop,
+            kwargs={"store": False},
+            name="metal-kv-load",
+            daemon=True,
+        )
+        self._storer = threading.Thread(
+            target=self._loop,
+            kwargs={"store": True},
+            name="metal-kv-store",
+            daemon=True,
+        )
+        self._loader.start()
+        self._storer.start()
 
     def submit_store(
         self, job_id: int, device_ptrs: DevicePointers, dst_spec: LoadStoreSpec
@@ -106,6 +205,8 @@ class MetalKVOffloadWorker(OffloadingWorker):
                 f"unexpected store spec types {type(device_ptrs).__name__} -> "
                 f"{type(dst_spec).__name__}"
             )
+        # Queued for the store thread. The caller fences flushed jobs with
+        # make_compute_wait before this step's forward writes their blocks.
         self._submit(job_id, device_ptrs, dst_spec, store=True)
         return True
 
@@ -116,7 +217,6 @@ class MetalKVOffloadWorker(OffloadingWorker):
         device_ptrs: DevicePointers,
         expedited: bool = False,
     ) -> bool:
-        # Transfers finish inside submission, so an expedited load never queues.
         if not isinstance(src_spec, CPULoadStoreSpec) or not isinstance(
             device_ptrs, DevicePointers
         ):
@@ -124,32 +224,105 @@ class MetalKVOffloadWorker(OffloadingWorker):
                 f"unexpected load spec types {type(src_spec).__name__} -> "
                 f"{type(device_ptrs).__name__}"
             )
-        self._submit(job_id, device_ptrs, src_spec, store=False)
+        # Queued for the load thread. expedited marks the connector's sync
+        # load and does not change this method. The caller waits on those
+        # job ids before the same step's forward.
+        self._submit(job_id, src_spec, device_ptrs, store=False)
         return True
 
     def _submit(
         self,
         job_id: int,
-        device_ptrs: DevicePointers,
-        cpu_spec: CPULoadStoreSpec,
+        left: LoadStoreSpec | DevicePointers,
+        right: LoadStoreSpec | DevicePointers,
         *,
         store: bool,
     ) -> None:
-        start = time.perf_counter()
-        num_bytes = 0
-        for gpu_ids, chunks, subs in self._slices(device_ptrs, cpu_spec, store=store):
-            if store:
-                num_bytes += self._store(gpu_ids, chunks, subs)
-            else:
-                num_bytes += self._load(gpu_ids, chunks, subs)
-        self._finished.append(
-            TransferResult(
-                job_id=job_id,
-                success=True,
-                transfer_size=num_bytes,
-                transfer_time=time.perf_counter() - start,
+        """Queue one transfer. The matching thread runs its slices."""
+        device_ptrs, cpu_spec = (left, right) if store else (right, left)
+        if not isinstance(device_ptrs, DevicePointers) or not isinstance(
+            cpu_spec, CPULoadStoreSpec
+        ):
+            raise TypeError(
+                f"unexpected {'store' if store else 'load'} spec types "
+                f"{type(left).__name__} -> {type(right).__name__}"
             )
+        slices = list(self._slices(device_ptrs, cpu_spec, store=store))
+        job = _Pending(
+            job_id=job_id,
+            store=store,
+            slices=slices,
+            started=time.perf_counter(),
         )
+        # Commit writes already sitting on this thread's stream. The worker
+        # thread can then read their events. It cannot encode this thread's
+        # stream, and this does not wait for the GPU. An empty buffer list
+        # has nothing to commit.
+        if self.storage.buffers:
+            mx.async_eval(*self.storage.buffers)
+        with self._cv:
+            self._queue.append(job)
+            self._cv.notify_all()
+
+    def _loop(self, *, store: bool) -> None:
+        """Run this direction's jobs, one slice at a time, on its stream."""
+        mx.set_default_stream(self._store_stream if store else self._load_stream)
+        while True:
+            with self._cv:
+                job: _Pending | None = None
+                while job is None and not self._stop:
+                    job = next(
+                        (
+                            item
+                            for item in self._queue
+                            if item.store == store and not item.launched
+                        ),
+                        None,
+                    )
+                    if job is None:
+                        self._cv.wait()
+                if job is None:
+                    return
+                job.launched = True
+            self._run(job)
+
+    def _run(self, job: _Pending) -> None:
+        try:
+            total = 0
+            last = len(job.slices) - 1
+            for index, (gpu_ids, chunks, subs) in enumerate(job.slices):
+                if job.store:
+                    scheduled = self._schedule_store(gpu_ids)
+                else:
+                    scheduled = self._schedule_load(gpu_ids, chunks, subs)
+                total += scheduled.num_bytes
+                if job.store and index == last:
+                    # Published before the wait, so make_compute_wait can
+                    # fence this gather while it is still in flight.
+                    job.fences = list(scheduled.fences)
+                    job.gather_ready.set()
+                else:
+                    job.rows = scheduled.rows
+                _await_fences(scheduled.fences)
+                if job.store:
+                    self._write_host(scheduled.rows, chunks, subs)
+                job.rows = []
+                scheduled.release()
+            job.num_bytes = total
+            job.success = True
+        except Exception:
+            logger.exception(
+                "KV offload %s job %s failed",
+                "store" if job.store else "load",
+                job.job_id,
+            )
+            job.success = False
+        finally:
+            job.fences = []
+            job.rows.clear()
+            job.gather_ready.set()
+            job.finished_at = time.perf_counter()
+            job.ready.set()
 
     def _slices(self, device_ptrs: DevicePointers, cpu_spec, *, store: bool):
         """Validate a transfer and yield it in slices of (gpu, chunk, sub-slot).
@@ -237,43 +410,141 @@ class MetalKVOffloadWorker(OffloadingWorker):
         offsets = ptrs - np.uint64(tensor.data_ptr())
         return (offsets // np.uint64(tensor.stride(0))).astype(np.int64)
 
-    def _store(self, gpu_ids, chunks, subs) -> int:
-        src = mx.array(gpu_ids, dtype=mx.int32)
-        rows = [page[src] for page in self.storage.pages]
-        mx.eval(*rows)
-        moved = 0
+    def _schedule_store(self, gpu_ids) -> _ScheduledSlice:
+        """Gather one slice on ``_store_stream`` and commit it.
+
+        The buffer lock covers the read and the commit, so a forward write
+        cannot publish an unscheduled node this thread would then have to
+        encode. The gather outputs are the fence.
+        """
+        with self.storage.buffer_lock:
+            src = mx.array(gpu_ids, dtype=mx.int32)
+            rows = [page[src] for page in self.storage.pages]
+            if rows:
+                mx.async_eval(*rows)
+        moved = sum(int(row.nbytes) for row in rows)
+        return _ScheduledSlice(rows=rows, fences=rows, num_bytes=moved)
+
+    def _write_host(self, rows: list[mx.array], chunks, subs) -> None:
+        """Copy gathered rows into the host pool. The rows are already evaluated."""
         for host, page_rows in zip(self._host, rows, strict=True):
             data = np.frombuffer(memoryview(page_rows), dtype=np.uint8)
             host[chunks, subs] = data.reshape(page_rows.shape)
-            moved += data.nbytes
-        return moved
 
-    def _load(self, gpu_ids, chunks, subs) -> int:
-        """Scatter host rows into the pages.
+    def _schedule_load(self, gpu_ids, chunks, subs) -> _ScheduledSlice:
+        """Copy one slice, scatter it on ``_load_stream``, and publish it.
 
-        The scatter reads the current page view, so it runs after any pending
-        native write to these blocks, including stale zeroing.
+        The buffer lock is held across the scatter and the commit, so a
+        forward write cannot rebind ``storage.buffers`` onto an unscheduled
+        node this thread would then have to encode. The scatter outputs are
+        committed before they are published, and they are what the fence
+        waits on: a later ``mx.depends`` on this same stream would not.
         """
-        moved = 0
-        rows = []
-        for host in self._host:
-            # Fancy indexing copies, so the pool row is free once this returns.
-            host_rows = host[chunks, subs]
-            rows.append(mx.array(host_rows))
-            moved += host_rows.nbytes
-        self.storage.scatter_rows(rows, gpu_ids)
-        mx.eval(*self.storage.pages)
-        return moved
+        from vllm_metal.metal import get_ops
+
+        # Held across the copy and the commit. A zero or forward write blocks
+        # in ``CacheViews.__setitem__`` instead of publishing an unscheduled
+        # node on the forward stream, which this thread cannot encode.
+        with self.storage.buffer_lock:
+            moved = 0
+            rows: list[mx.array] = []
+            for host in self._host:
+                # Fancy indexing copies, so the pool row may be reused once
+                # this returns. The array built from that copy is what the
+                # kernel reads.
+                host_rows = host[chunks, subs]
+                rows.append(mx.array(host_rows))
+                moved += int(host_rows.nbytes)
+            dst = mx.array(gpu_ids, dtype=mx.int32)
+            written = [
+                get_ops().gdn_state_scatter(
+                    self.storage.pages[i],
+                    page_rows,
+                    dst,
+                    stream=self._load_stream,
+                )
+                for i, page_rows in enumerate(rows)
+            ]
+            if written:
+                mx.async_eval(*written)
+            for index, value in enumerate(written):
+                region = self.storage.pages.descriptors[index][0]
+                self.storage.buffers[region] = value
+        return _ScheduledSlice(rows=rows, fences=written, num_bytes=moved)
 
     def get_finished(self) -> list[TransferResult]:
-        finished = self._finished
-        self._finished = []
+        finished: list[TransferResult] = []
+        kept: deque[_Pending] = deque()
+        blocked = {False: False, True: False}
+        with self._cv:
+            for job in self._queue:
+                if blocked[job.store] or not job.ready.is_set():
+                    blocked[job.store] = True
+                    kept.append(job)
+                    continue
+                finished.append(job.to_result())
+            self._queue = kept
         return finished
 
+    def _find(self, job_id: int) -> _Pending | None:
+        for job in self._queue:
+            if job.job_id == job_id:
+                return job
+        return None
+
     def wait(self, job_ids: set[int]) -> None:
-        pass  # transfers complete in submit_*
+        """Block until these jobs have signaled.
+
+        The connector calls this for sync loads before the same step's
+        forward, and it waits until ``ready``: the load's last slice, or the
+        store's host-pool write, not a poll. A job that already finished, or
+        was never submitted, is not an error.
+        """
+        pending: list[_Pending] = []
+        with self._cv:
+            for job_id in job_ids:
+                job = self._find(job_id)
+                if job is not None:
+                    pending.append(job)
+        for job in pending:
+            job.ready.wait()
+
+    def make_compute_wait(self, job_ids: set[int]) -> None:
+        """Order this step's cache writes after the newest flushed store.
+
+        Stores run in submission order on one stream, and each slice is
+        queued only after the previous fence, so the newest flushed job's
+        last gather implies the earlier ones. This waits until that gather
+        exists, then makes the cache buffers depend on it. The GPU runs the
+        gather before a later write; this thread does not wait for the copy.
+        A job that already finished, or was never a store, is not an error.
+        """
+        chosen: _Pending | None = None
+        with self._cv:
+            for item in reversed(self._queue):
+                if item.store and item.job_id in job_ids:
+                    chosen = item
+                    break
+        if chosen is None:
+            return
+        chosen.gather_ready.wait()
+        fences = list(chosen.fences)
+        if chosen.ready.is_set() or not fences:
+            return
+        # The commit stays under the lock. The store thread reads these
+        # buffers; an unscheduled depends node is not encodable there.
+        with self.storage.buffer_lock:
+            self.storage.buffers = mx.depends(self.storage.buffers, fences)
+            if self.storage.buffers:
+                mx.async_eval(*self.storage.buffers)
 
     def release_host_pool(self) -> None:
+        # The pool is the store destination and the load source. Sleep can
+        # free it only after those copies have finished with it.
+        with self._cv:
+            pending = list(self._queue)
+        for job in pending:
+            job.ready.wait()
         if self.region is not None:
             self.region.release_pages()
 
@@ -282,6 +553,17 @@ class MetalKVOffloadWorker(OffloadingWorker):
             self.region.reuse_pages()
 
     def shutdown(self) -> None:
+        # The slices in flight may still be reading their source rows.
+        with self._cv:
+            pending = list(self._queue)
+        for job in pending:
+            job.ready.wait()
+        with self._cv:
+            self._stop = True
+            self._cv.notify_all()
+        self._loader.join()
+        self._storer.join()
+        self._queue.clear()
         self._host.clear()
         if self.region is not None:
             self.region.cleanup()
