@@ -69,6 +69,7 @@ def test_store_placement_matches_cuda(
     ptrs = device_ptrs(worker, gpu_blocks, block_index)
 
     assert worker.submit_store(1, ptrs, CPULoadStoreSpec(cpu_blocks))
+    worker.wait({1})
     assert [r.job_id for r in worker.get_finished()] == [1]
 
     skip = block_index % factor

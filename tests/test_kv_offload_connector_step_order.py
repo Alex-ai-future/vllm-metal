@@ -3,11 +3,12 @@
 
 Upstream's store fencing depends on an ordering across step boundaries. Step
 k's context close runs ``prepare_store_kv``, which queues that step's store
-jobs; step k+1's ``handle_preemptions`` then submits them, and ``submit_store``
-performs the copy synchronously. If step k's context is still open at that
-point its jobs are not queued yet, so the copy runs a step later, against
-blocks the intervening forward has overwritten. That is a silent wrong-KV
-write into the offload pool, so the ordering is a correctness contract.
+jobs; step k+1's ``handle_preemptions`` submits them and
+``make_compute_wait`` fences the flushed ones before this step's forward.
+If step k's context is still open at that point its jobs are not queued
+yet, so the gather runs a step later, against blocks the intervening
+forward has overwritten. That is a silent wrong-KV write into the offload
+pool, so the ordering is a correctness contract.
 
 Two levels are covered. ``execute_model`` is driven for real, far enough to
 record that it handles preemptions before opening the step, then stopped with
