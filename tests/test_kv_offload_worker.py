@@ -186,21 +186,31 @@ def test_expedited_load_is_finished_when_waited_on() -> None:
         np.testing.assert_array_equal(a, b)
 
 
-class _HeldFence:
-    """Stall the load-completion wait so a test can observe the in-flight job."""
+def _job(worker, job_id: int):
+    for job in worker._queue:
+        if job.job_id == job_id:
+            return job
+    raise AssertionError(f"job {job_id} is not queued")
 
-    def __init__(self, monkeypatch: pytest.MonkeyPatch) -> None:
+
+class _HeldFence:
+    """Stall one direction's fence wait so a test can observe the in-flight job."""
+
+    def __init__(self, monkeypatch: pytest.MonkeyPatch, thread_name: str) -> None:
         self._gate = threading.Event()
         self.entered = threading.Event()
-        real_await = kv_worker._await_load_fences
+        real_await = kv_worker._await_fences
 
         def blocked(fences: list) -> None:
+            if threading.current_thread().name != thread_name:
+                real_await(fences)
+                return
             self.entered.set()
             if not self._gate.wait(30):
-                raise TimeoutError("load fence gate was not released")
+                raise TimeoutError(f"{thread_name} fence gate was not released")
             real_await(fences)
 
-        monkeypatch.setattr(kv_worker, "_await_load_fences", blocked)
+        monkeypatch.setattr(kv_worker, "_await_fences", blocked)
 
     def release(self) -> None:
         self._gate.set()
@@ -211,7 +221,7 @@ def _load_blocked_on_its_fence(monkeypatch: pytest.MonkeyPatch):
 
     Submission has returned; the scatter fence has not been observed yet.
     """
-    gate = _HeldFence(monkeypatch)
+    gate = _HeldFence(monkeypatch, "metal-kv-load")
     storage = make_storage()
     worker = make_worker(storage)
     randomize(storage)
@@ -232,7 +242,7 @@ def test_get_finished_reports_a_load_only_after_its_fence(monkeypatch) -> None:
     worker, gate, _ptrs = _load_blocked_on_its_fence(monkeypatch)
     try:
         assert [r.job_id for r in worker.get_finished()] == [1]
-        assert 2 in worker._loads
+        assert _job(worker, 2).job_id == 2
     finally:
         gate.release()
 
@@ -245,12 +255,12 @@ def test_load_source_rows_live_until_the_fence_is_awaited(monkeypatch) -> None:
     """The mx.arrays copied from the host pool outlive the scatter read."""
     worker, gate, _ptrs = _load_blocked_on_its_fence(monkeypatch)
     try:
-        assert worker._loads[2].rows
+        assert _job(worker, 2).rows
     finally:
         gate.release()
 
     worker.wait({2})
-    job = worker._loads[2]
+    job = _job(worker, 2)
     assert job.rows == [] and job.success
 
 
@@ -371,28 +381,18 @@ def test_make_compute_wait_snapshots_bytes_before_a_later_write(monkeypatch) -> 
     randomize(storage)
     gpu_blocks, cpu_chunks = [5, 2], [0, 1]
     original = snapshot_blocks(storage, gpu_blocks)
-    gate = threading.Event()
-    entered = threading.Event()
-    real_await = kv_worker._await_store_fences
-
-    def blocked(fences: list) -> None:
-        entered.set()
-        if not gate.wait(30):
-            raise TimeoutError("store fence gate was not released")
-        real_await(fences)
-
-    monkeypatch.setattr(kv_worker, "_await_store_fences", blocked)
+    gate = _HeldFence(monkeypatch, "metal-kv-store")
     try:
         assert worker.submit_store(
             1, device_ptrs(worker, gpu_blocks), CPULoadStoreSpec(cpu_chunks)
         )
-        if not entered.wait(5):
+        if not gate.entered.wait(5):
             raise AssertionError("submit_store returned without arming the fence")
         assert worker.get_finished() == []
         worker.make_compute_wait({1})
         zero_blocks(storage, gpu_blocks)
     finally:
-        gate.set()
+        gate.release()
 
     worker.wait({1})
     for host, rows in zip(worker._host, original, strict=True):
