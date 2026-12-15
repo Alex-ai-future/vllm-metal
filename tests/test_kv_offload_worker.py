@@ -420,6 +420,7 @@ def test_transfer_size_counts_every_page_byte() -> None:
 def test_empty_group_is_a_noop() -> None:
     worker = make_worker(make_storage())
     assert worker.submit_store(1, device_ptrs(worker, []), CPULoadStoreSpec([]))
+    worker.wait({1})
     (result,) = worker.get_finished()
     assert result.success and result.transfer_size == 0
 

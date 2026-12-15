@@ -254,16 +254,11 @@ class MetalKVOffloadWorker(OffloadingWorker):
             slices=slices,
             started=time.perf_counter(),
         )
-        if not slices:
-            job.launched = True
-            job.success = True
-            job.finished_at = time.perf_counter()
-            job.ready.set()
-            job.gather_ready.set()
-        elif self.storage.buffers:
-            # Commit writes already sitting on this thread's stream. The
-            # worker thread can then read their events. It cannot encode
-            # this thread's stream, and this does not wait for the GPU.
+        # Commit writes already sitting on this thread's stream. The worker
+        # thread can then read their events. It cannot encode this thread's
+        # stream, and this does not wait for the GPU. An empty buffer list
+        # has nothing to commit.
+        if self.storage.buffers:
             mx.async_eval(*self.storage.buffers)
         with self._cv:
             self._queue.append(job)
